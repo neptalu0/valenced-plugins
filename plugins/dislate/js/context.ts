@@ -18,6 +18,7 @@ export interface MessageContext {
 
 let cachedMessageStore: any = null
 let cachedReferencedMessageStore: any = null
+let cachedPendingReplyStore: any = null
 let cachedUserStore: any = null
 
 function getMessageStore(): any {
@@ -54,6 +55,26 @@ function getReferencedMessageStore(): any {
 		const mod = getModule(byProps('getMessageByReference'))
 		if (mod?.getMessageByReference) {
 			cachedReferencedMessageStore = mod
+			return mod
+		}
+	} catch {}
+	return null
+}
+
+function getPendingReplyStore(): any {
+	if (cachedPendingReplyStore?.getPendingReply) {
+		return cachedPendingReplyStore
+	}
+	const g = globalThis as any
+	const fromValenced = g.valenced?.discord?.stores?.PendingReplyStore
+	if (fromValenced?.getPendingReply) {
+		cachedPendingReplyStore = fromValenced
+		return fromValenced
+	}
+	try {
+		const mod = getModule(byProps('getPendingReply'))
+		if (mod?.getPendingReply) {
+			cachedPendingReplyStore = mod
 			return mod
 		}
 	} catch {}
@@ -172,6 +193,83 @@ function resolveReplyParent(
 	return refObj || null
 }
 
+function traceReplyChain(
+	startCursor: any,
+	defaultChannelId: string,
+	initialEntries: ContextEntry[],
+	visited: Set<string>,
+	originalCache: Map<string, string> | undefined,
+	MessageStore: any,
+	ReferencedMessageStore: any,
+): ContextEntry[] {
+	const chain = [...initialEntries]
+	let cursor: any = startCursor
+
+	while (chain.length < MAX_REPLY_DEPTH) {
+		const parent = resolveReplyParent(
+			cursor,
+			defaultChannelId,
+			MessageStore,
+			ReferencedMessageStore,
+		)
+		if (!parent?.id || visited.has(String(parent.id))) break
+		visited.add(String(parent.id))
+
+		const text = getRawContextText(parent, originalCache, true)
+		if (text) {
+			chain.push({
+				id: String(parent.id),
+				author: getAuthorName(parent),
+				text,
+			})
+		}
+		cursor = parent
+	}
+
+	chain.reverse()
+	return chain
+}
+
+function collectRecentChannelHistory(
+	channelId: string,
+	originalCache: Map<string, string> | undefined,
+	limit: number,
+	MessageStore: any,
+	beforeMessageId?: string,
+): MessageContext {
+	const channelMessages = extractChannelMessages(
+		MessageStore?.getMessages?.(channelId),
+	)
+	if (channelMessages.length === 0) {
+		return { mode: 'none', entries: [] }
+	}
+
+	const candidates = channelMessages
+		.filter((m) =>
+			beforeMessageId
+				? m?.id && compareSnowflakes(m.id, beforeMessageId) < 0
+				: Boolean(m?.id),
+		)
+		.sort((a, b) => compareSnowflakes(a.id, b.id))
+
+	const entries: ContextEntry[] = []
+	for (let i = candidates.length - 1; i >= 0 && entries.length < limit; i--) {
+		const m = candidates[i]
+		const text = getRawContextText(m, originalCache, false)
+		if (!text) continue
+		entries.push({
+			id: String(m.id),
+			author: getAuthorName(m),
+			text,
+		})
+	}
+
+	entries.reverse()
+	return entries.length > 0
+		? { mode: 'channel-history', entries }
+		: { mode: 'none', entries: [] }
+}
+
 /**
  * Resolves conversation context for a tapped message:
  * - If it's a reply, traces the reply chain all the way back to the root source message.
@@ -200,63 +298,91 @@ export function collectMessageContext(
 	)
 
 	if (isReply) {
-		const chain: ContextEntry[] = []
-		const visited = new Set<string>([String(messageId)])
-		let cursor: any = fullTarget
-
-		for (let depth = 0; depth < MAX_REPLY_DEPTH; depth++) {
-			const parent = resolveReplyParent(
-				cursor,
-				channelId,
-				MessageStore,
-				ReferencedMessageStore,
-			)
-			if (!parent?.id || visited.has(String(parent.id))) break
-			visited.add(String(parent.id))
-
-			const text = getRawContextText(parent, originalCache, true)
-			if (text) {
-				chain.push({
-					id: String(parent.id),
-					author: getAuthorName(parent),
-					text,
-				})
-			}
-			cursor = parent
-		}
-
+		const chain = traceReplyChain(
+			fullTarget,
+			channelId,
+			[],
+			new Set<string>([String(messageId)]),
+			originalCache,
+			MessageStore,
+			ReferencedMessageStore,
+		)
 		if (chain.length > 0) {
-			chain.reverse()
 			return { mode: 'reply-chain', entries: chain }
 		}
 	}
 
-	// Lone message (or unresolvable reply): collect preceding channel messages
-	const channelMessages = extractChannelMessages(
-		MessageStore?.getMessages?.(channelId),
+	return collectRecentChannelHistory(
+		channelId,
+		originalCache,
+		limit,
+		MessageStore,
+		String(messageId),
 	)
-	if (channelMessages.length === 0) {
+}
+
+/**
+ * Resolves conversation context for an outgoing message in a channel (e.g. /translate):
+ * - If there is an active pending reply in the channel, traces from the pending target
+ *   all the way back to its root source message (oldest -> pending target).
+ * - Otherwise grabs up to `limit` most recent messages in the channel.
+ */
+export function collectChannelContext(
+	channelId: string,
+	originalCache?: Map<string, string>,
+	limit: number = DEFAULT_CONTEXT_LIMIT,
+): MessageContext {
+	if (!channelId) {
 		return { mode: 'none', entries: [] }
 	}
 
-	const preceding = channelMessages
-		.filter((m) => m?.id && compareSnowflakes(m.id, messageId) < 0)
-		.sort((a, b) => compareSnowflakes(a.id, b.id))
+	const MessageStore = getMessageStore()
+	const ReferencedMessageStore = getReferencedMessageStore()
+	const pending = getPendingReplyStore()?.getPendingReply?.(channelId)
 
-	const entries: ContextEntry[] = []
-	for (let i = preceding.length - 1; i >= 0 && entries.length < limit; i--) {
-		const m = preceding[i]
-		const text = getRawContextText(m, originalCache, false)
-		if (!text) continue
-		entries.push({
-			id: String(m.id),
-			author: getAuthorName(m),
-			text,
-		})
+	if (pending) {
+		const pendingMsg = pending.message || null
+		const pendingId = pendingMsg?.id || pending.messageId
+		const pendingChannelId =
+			pendingMsg?.channel_id || pending.channelId || channelId
+
+		const resolvedTarget = pendingId
+			? MessageStore?.getMessage?.(pendingChannelId, pendingId) ||
+				MessageStore?.getMessage?.(channelId, pendingId) ||
+				pendingMsg
+			: pendingMsg
+
+		if (resolvedTarget?.id) {
+			const targetText = getRawContextText(resolvedTarget, originalCache, true)
+			const initialEntries: ContextEntry[] = targetText
+				? [
+						{
+							id: String(resolvedTarget.id),
+							author: getAuthorName(resolvedTarget),
+							text: targetText,
+						},
+					]
+				: []
+
+			const chain = traceReplyChain(
+				resolvedTarget,
+				pendingChannelId,
+				initialEntries,
+				new Set<string>([String(resolvedTarget.id)]),
+				originalCache,
+				MessageStore,
+				ReferencedMessageStore,
+			)
+			if (chain.length > 0) {
+				return { mode: 'reply-chain', entries: chain }
+			}
+		}
 	}
 
-	entries.reverse()
-	return entries.length > 0
-		? { mode: 'channel-history', entries }
-		: { mode: 'none', entries: [] }
+	return collectRecentChannelHistory(
+		channelId,
+		originalCache,
+		limit,
+		MessageStore,
+	)
 }

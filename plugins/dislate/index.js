@@ -484,6 +484,7 @@ CRITICAL FORMATTING RULES:
 
 	let cachedMessageStore = null
 	let cachedReferencedMessageStore = null
+	let cachedPendingReplyStore = null
 	let cachedUserStore = null
 
 	function findModuleByProps(...props) {
@@ -538,6 +539,23 @@ CRITICAL FORMATTING RULES:
 		const mod = findModuleByProps('getMessageByReference')
 		if (mod?.getMessageByReference) {
 			cachedReferencedMessageStore = mod
+			return mod
+		}
+		return null
+	}
+
+	function getPendingReplyStore() {
+		if (cachedPendingReplyStore?.getPendingReply) {
+			return cachedPendingReplyStore
+		}
+		const fromValenced = valenced?.discord?.stores?.PendingReplyStore
+		if (fromValenced?.getPendingReply) {
+			cachedPendingReplyStore = fromValenced
+			return fromValenced
+		}
+		const mod = findModuleByProps('getPendingReply')
+		if (mod?.getPendingReply) {
+			cachedPendingReplyStore = mod
 			return mod
 		}
 		return null
@@ -637,6 +655,81 @@ CRITICAL FORMATTING RULES:
 		return refObj || null
 	}
 
+	function traceReplyChain(
+		startCursor,
+		defaultChannelId,
+		initialEntries,
+		visited,
+		originalCache,
+		MessageStore,
+		ReferencedMessageStore,
+	) {
+		const chain = [...initialEntries]
+		let cursor = startCursor
+
+		while (chain.length < MAX_REPLY_DEPTH) {
+			const parent = resolveReplyParent(
+				cursor,
+				defaultChannelId,
+				MessageStore,
+				ReferencedMessageStore,
+			)
+			if (!parent?.id || visited.has(String(parent.id))) break
+			visited.add(String(parent.id))
+
+			const text = getRawContextText(parent, originalCache, true)
+			if (text) {
+				chain.push({
+					id: String(parent.id),
+					author: getAuthorName(parent),
+					text,
+				})
+			}
+			cursor = parent
+		}
+
+		chain.reverse()
+		return chain
+	}
+
+	function collectRecentChannelHistory(
+		channelId,
+		originalCache,
+		limit,
+		MessageStore,
+		beforeMessageId,
+	) {
+		const channelMessages = extractChannelMessages(MessageStore?.getMessages?.(channelId))
+		if (channelMessages.length === 0) {
+			return { mode: 'none', entries: [] }
+		}
+
+		const candidates = channelMessages
+			.filter((m) =>
+				beforeMessageId
+					? m?.id && compareSnowflakes(m.id, beforeMessageId) < 0
+					: Boolean(m?.id),
+			)
+			.sort((a, b) => compareSnowflakes(a.id, b.id))
+
+		const entries = []
+		for (let i = candidates.length - 1; i >= 0 && entries.length < limit; i--) {
+			const m = candidates[i]
+			const text = getRawContextText(m, originalCache, false)
+			if (!text) continue
+			entries.push({
+				id: String(m.id),
+				author: getAuthorName(m),
+				text,
+			})
+		}
+
+		entries.reverse()
+		return entries.length > 0
+			? { mode: 'channel-history', entries }
+			: { mode: 'none', entries: [] }
+	}
+
 	function collectMessageContext(message, originalCache, limit = DEFAULT_CONTEXT_LIMIT) {
 		const messageId = message?.id
 		const channelId = message?.channel_id
@@ -655,62 +748,83 @@ CRITICAL FORMATTING RULES:
 		)
 
 		if (isReply) {
-			const chain = []
-			const visited = new Set([String(messageId)])
-			let cursor = fullTarget
-
-			for (let depth = 0; depth < MAX_REPLY_DEPTH; depth++) {
-				const parent = resolveReplyParent(
-					cursor,
-					channelId,
-					MessageStore,
-					ReferencedMessageStore,
-				)
-				if (!parent?.id || visited.has(String(parent.id))) break
-				visited.add(String(parent.id))
-
-				const text = getRawContextText(parent, originalCache, true)
-				if (text) {
-					chain.push({
-						id: String(parent.id),
-						author: getAuthorName(parent),
-						text,
-					})
-				}
-				cursor = parent
-			}
-
+			const chain = traceReplyChain(
+				fullTarget,
+				channelId,
+				[],
+				new Set([String(messageId)]),
+				originalCache,
+				MessageStore,
+				ReferencedMessageStore,
+			)
 			if (chain.length > 0) {
-				chain.reverse()
 				return { mode: 'reply-chain', entries: chain }
 			}
 		}
 
-		const channelMessages = extractChannelMessages(MessageStore?.getMessages?.(channelId))
-		if (channelMessages.length === 0) {
+		return collectRecentChannelHistory(
+			channelId,
+			originalCache,
+			limit,
+			MessageStore,
+			String(messageId),
+		)
+	}
+
+	function collectChannelContext(channelId, originalCache, limit = DEFAULT_CONTEXT_LIMIT) {
+		if (!channelId) {
 			return { mode: 'none', entries: [] }
 		}
 
-		const preceding = channelMessages
-			.filter((m) => m?.id && compareSnowflakes(m.id, messageId) < 0)
-			.sort((a, b) => compareSnowflakes(a.id, b.id))
+		const MessageStore = getMessageStore()
+		const ReferencedMessageStore = getReferencedMessageStore()
+		const pending = getPendingReplyStore()?.getPendingReply?.(channelId)
 
-		const entries = []
-		for (let i = preceding.length - 1; i >= 0 && entries.length < limit; i--) {
-			const m = preceding[i]
-			const text = getRawContextText(m, originalCache, false)
-			if (!text) continue
-			entries.push({
-				id: String(m.id),
-				author: getAuthorName(m),
-				text,
-			})
+		if (pending) {
+			const pendingMsg = pending.message || null
+			const pendingId = pendingMsg?.id || pending.messageId
+			const pendingChannelId =
+				pendingMsg?.channel_id || pending.channelId || channelId
+
+			const resolvedTarget = pendingId
+				? MessageStore?.getMessage?.(pendingChannelId, pendingId) ||
+					MessageStore?.getMessage?.(channelId, pendingId) ||
+					pendingMsg
+				: pendingMsg
+
+			if (resolvedTarget?.id) {
+				const targetText = getRawContextText(resolvedTarget, originalCache, true)
+				const initialEntries = targetText
+					? [
+							{
+								id: String(resolvedTarget.id),
+								author: getAuthorName(resolvedTarget),
+								text: targetText,
+							},
+						]
+					: []
+
+				const chain = traceReplyChain(
+					resolvedTarget,
+					pendingChannelId,
+					initialEntries,
+					new Set([String(resolvedTarget.id)]),
+					originalCache,
+					MessageStore,
+					ReferencedMessageStore,
+				)
+				if (chain.length > 0) {
+					return { mode: 'reply-chain', entries: chain }
+				}
+			}
 		}
 
-		entries.reverse()
-		return entries.length > 0
-			? { mode: 'channel-history', entries }
-			: { mode: 'none', entries: [] }
+		return collectRecentChannelHistory(
+			channelId,
+			originalCache,
+			limit,
+			MessageStore,
+		)
 	}
 
 	function getDispatcher() {
@@ -1767,6 +1881,11 @@ CRITICAL FORMATTING RULES:
 						const targetLang = resolveLanguageCode(toLangArg)
 						const langName = LANGUAGES[targetLang] || targetLang.toUpperCase()
 						const engineName = (currentSettings.engine || 'google').toUpperCase()
+						// Capture context synchronously before Discord clears any pending reply state.
+						const context =
+							currentSettings.engine === 'ai' && channelId
+								? collectChannelContext(channelId, messageCache)
+								: undefined
 						showToast(`Translating to ${langName} via ${engineName}...`)
 
 						// Asynchronously run translation without blocking Discord command runner
@@ -1778,6 +1897,7 @@ CRITICAL FORMATTING RULES:
 									engine: currentSettings.engine,
 									sourceLang: 'auto',
 									targetLang,
+									context,
 								})
 
 								if (!res || !res.translatedText) {
@@ -1882,6 +2002,7 @@ CRITICAL FORMATTING RULES:
 				localCleanups.length = 0
 				cachedMessageStore = null
 				cachedReferencedMessageStore = null
+				cachedPendingReplyStore = null
 				cachedUserStore = null
 				messageCache.clear()
 				translationCache.clear()

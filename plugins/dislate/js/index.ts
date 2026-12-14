@@ -9,7 +9,7 @@ import { clearTranslationCache, translate } from './translator'
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
-const messageCache = new Map<string, string>()
+export const messageCache = new Map<string, string>()
 const cleanups: Array<() => void> = []
 
 // ---------------------------------------------------------------------------

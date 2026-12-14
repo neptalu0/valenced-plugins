@@ -1,7 +1,8 @@
 import { getModules } from '@valenced/modules/finders'
 import { withProps } from '@valenced/modules/finders/filters'
 import { instead } from '@valenced/patcher'
-import { maskContent, unmaskContent } from './index'
+import { collectChannelContext } from './context'
+import { maskContent, messageCache, unmaskContent } from './index'
 import { LANGUAGES } from './languages'
 import { getSettings } from './storage'
 import { translate } from './translator'
@@ -442,6 +443,11 @@ export function registerTranslateCommand(api?: any): () => void {
 				const langName = LANGUAGES[targetLang] || targetLang.toUpperCase()
 				const settings = getSettings()
 				const engineName = (settings.engine || 'google').toUpperCase()
+				// Capture context synchronously before Discord clears any pending reply state.
+				const context =
+					settings.engine === 'ai' && channelId
+						? collectChannelContext(channelId, messageCache)
+						: undefined
 				showToast(`Translating to ${langName} via ${engineName}...`)
 
 				;(async () => {
@@ -452,6 +458,7 @@ export function registerTranslateCommand(api?: any): () => void {
 							engine: settings.engine,
 							sourceLang: 'auto',
 							targetLang,
+							context,
 						})
 
 						if (!res || !res.translatedText) {
