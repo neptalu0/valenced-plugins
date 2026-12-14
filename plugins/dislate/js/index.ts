@@ -2,6 +2,7 @@ import { getModule } from '@valenced/modules/finders'
 import { byProps } from '@valenced/modules/finders/filters'
 import { patchMessageActionSheet } from './actionsheet'
 import { registerTranslateCommand } from './command'
+import { collectMessageContext } from './context'
 import { getSettings, loadSettings, saveSettings } from './storage'
 import { clearTranslationCache, translate } from './translator'
 
@@ -85,12 +86,17 @@ async function handleTranslate(message: any) {
 	messageCache.set(messageId, originalContent)
 
 	const { masked, placeholders } = maskContent(originalContent)
+	const context =
+		settings.engine === 'ai'
+			? collectMessageContext(message, messageCache)
+			: undefined
 
 	try {
 		const res = await translate(masked, {
 			engine: settings.engine,
 			sourceLang: settings.sourceLanguage,
 			targetLang: settings.targetLanguage,
+			context,
 		})
 
 		const translatedText = unmaskContent(res.translatedText, placeholders)

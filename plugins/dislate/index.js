@@ -315,7 +315,7 @@
 		}
 	}
 
-	async function translateAI(text, targetLang = 'en', sourceLang = 'auto') {
+	async function translateAI(text, targetLang = 'en', sourceLang = 'auto', context = null) {
 		const trimmed = text.trim()
 		if (!trimmed) {
 			return { translatedText: text, sourceLang, targetLang, engine: 'ai' }
@@ -342,8 +342,15 @@
 			url = `${url}/v1/chat/completions`
 		}
 		const targetName = getLanguageName(targetLang) || targetLang
+		const sourceHint =
+			sourceLang && sourceLang !== 'auto'
+				? ` from ${getLanguageName(sourceLang) || sourceLang}`
+				: ''
 
-		const systemPrompt = `You are a professional Discord translator. Translate the text into ${targetName}.
+		const systemPrompt = `You translate casual Discord chat messages${sourceHint} into ${targetName}.
+Discord chat is informal and full of slang, internet memes, shitposts, brainrot, typos, and sarcasm—do NOT make the translation stiff, formal, or overly literal. Match the original message's casual tone, vibe, and energy naturally in ${targetName}.
+If conversation context (recent chat messages or a reply chain) is provided, use it ONLY to understand pronouns, references, inside jokes, and tone—NEVER translate or include the context in your output.
+
 CRITICAL FORMATTING RULES:
 1. Preserve ALL Discord Markdown syntax exactly:
    - Bold: **text**
@@ -357,8 +364,20 @@ CRITICAL FORMATTING RULES:
    - Lists: bullet points (-, *, •) and numbered lists (1., 2.)
    - Inline code: \`code\`
 2. NEVER convert plain text or URLs into markdown links [text](url).
-3. Output ONLY the translated text, without commentary, notes, or surrounding quotes.
+3. Output ONLY the translated target message, without commentary, labels, notes, or surrounding quotes.
 4. Keep all placeholders like __DISLATE_0__, __DISLATE_1__, etc. completely untouched.`
+
+		let userContent = trimmed
+		if (context && Array.isArray(context.entries) && context.entries.length > 0) {
+			const header =
+				context.mode === 'reply-chain'
+					? 'Reply chain context (oldest to immediate parent, for reference only — DO NOT translate or repeat):'
+					: 'Recent chat context (oldest to newest, for reference only — DO NOT translate or repeat):'
+			const contextLines = context.entries
+				.map((entry) => `- ${entry.author}: ${entry.text}`)
+				.join('\n')
+			userContent = `${header}\n${contextLines}\n\nTarget message to translate into ${targetName}:\n${trimmed}`
+		}
 
 		const response = await fetch(url, {
 			method: 'POST',
@@ -375,10 +394,10 @@ CRITICAL FORMATTING RULES:
 					},
 					{
 						role: 'user',
-						content: trimmed,
+						content: userContent,
 					},
 				],
-				temperature: 0.1,
+				temperature: 0.2,
 			}),
 		})
 
@@ -415,7 +434,11 @@ CRITICAL FORMATTING RULES:
 		const targetLang = options.targetLang || currentSettings.targetLanguage || 'en'
 		const sourceLang = options.sourceLang || currentSettings.sourceLanguage || 'auto'
 
-		const cacheKey = `${engine}:${sourceLang}:${targetLang}:${text}`
+		const contextKey =
+			engine === 'ai' && options.context?.entries?.length
+				? `:${options.context.mode}:${options.context.entries.map((e) => `${e.id}:${e.text}`).join('|')}`
+				: ''
+		const cacheKey = `${engine}:${sourceLang}:${targetLang}${contextKey}:${text}`
 		if (translationCache.has(cacheKey)) {
 			const cached = translationCache.get(cacheKey)
 			if (cached && cached.translatedText) {
@@ -426,7 +449,7 @@ CRITICAL FORMATTING RULES:
 		let result = null
 
 		if (engine === 'ai') {
-			result = await translateAI(text, targetLang, sourceLang)
+			result = await translateAI(text, targetLang, sourceLang, options.context)
 		} else if (engine === 'lingva') {
 			try {
 				result = await translateLingva(text, targetLang, sourceLang)
@@ -452,9 +475,243 @@ CRITICAL FORMATTING RULES:
 	}
 
 	// ---------------------------------------------------------------------------
-	// State & Flux Dispatcher
+	// State, Context Resolution & Flux Dispatcher
 	// ---------------------------------------------------------------------------
 	const messageCache = new Map()
+	const DEFAULT_CONTEXT_LIMIT = 8
+	const MAX_REPLY_DEPTH = 15
+	const MAX_CONTEXT_CHARS = 350
+
+	let cachedMessageStore = null
+	let cachedReferencedMessageStore = null
+	let cachedUserStore = null
+
+	function findModuleByProps(...props) {
+		try {
+			const finders =
+				valenced?.modules?.finders ||
+				globalThis.valenced?.modules?.finders
+			const filters = finders?.filters
+			const filterFn = filters?.byProps || filters?.withProps
+			if (finders && filterFn) {
+				if (typeof finders.getModule === 'function') {
+					const mod = finders.getModule(filterFn(...props))
+					if (mod) return mod
+				}
+				if (typeof finders.lookupModule === 'function') {
+					const list = finders.lookupModule(filterFn(...props))
+					if (list && list.length > 0) return list[0]
+				}
+			}
+		} catch (e) {
+			console.warn('[Dislate] findModuleByProps error:', e)
+		}
+		return null
+	}
+
+	function getMessageStore() {
+		if (cachedMessageStore?.getMessage && cachedMessageStore?.getMessages) {
+			return cachedMessageStore
+		}
+		const fromValenced = valenced?.discord?.stores?.MessageStore
+		if (fromValenced?.getMessage && fromValenced?.getMessages) {
+			cachedMessageStore = fromValenced
+			return fromValenced
+		}
+		const mod = findModuleByProps('getMessage', 'getMessages')
+		if (mod?.getMessage) {
+			cachedMessageStore = mod
+			return mod
+		}
+		return null
+	}
+
+	function getReferencedMessageStore() {
+		if (cachedReferencedMessageStore?.getMessageByReference) {
+			return cachedReferencedMessageStore
+		}
+		const fromValenced = valenced?.discord?.stores?.ReferencedMessageStore
+		if (fromValenced?.getMessageByReference) {
+			cachedReferencedMessageStore = fromValenced
+			return fromValenced
+		}
+		const mod = findModuleByProps('getMessageByReference')
+		if (mod?.getMessageByReference) {
+			cachedReferencedMessageStore = mod
+			return mod
+		}
+		return null
+	}
+
+	function getUserStore() {
+		if (cachedUserStore?.getUser) return cachedUserStore
+		const fromValenced = valenced?.discord?.stores?.UserStore
+		if (fromValenced?.getUser) {
+			cachedUserStore = fromValenced
+			return fromValenced
+		}
+		const mod = findModuleByProps('getUser', 'getCurrentUser')
+		if (mod?.getUser) {
+			cachedUserStore = mod
+			return mod
+		}
+		return null
+	}
+
+	function compareSnowflakes(a, b) {
+		const sa = String(a || '')
+		const sb = String(b || '')
+		if (sa.length !== sb.length) return sa.length - sb.length
+		return sa < sb ? -1 : sa > sb ? 1 : 0
+	}
+
+	function extractChannelMessages(collection) {
+		if (!collection) return []
+		if (Array.isArray(collection)) return collection
+		if (typeof collection.toArray === 'function') return collection.toArray()
+		if (Array.isArray(collection._array)) return collection._array
+		if (collection._map instanceof Map) return Array.from(collection._map.values())
+		if (collection._map && typeof collection._map === 'object') {
+			return Object.values(collection._map)
+		}
+		return []
+	}
+
+	function getAuthorName(msg) {
+		const author = msg?.author
+		if (author?.global_name) return author.global_name
+		if (author?.globalName) return author.globalName
+		if (author?.username) return author.username
+		if (author?.id) {
+			const user = getUserStore()?.getUser?.(author.id)
+			if (user) {
+				return user.globalName || user.global_name || user.username || 'User'
+			}
+		}
+		return 'User'
+	}
+
+	function getRawContextText(msg, originalCache, allowFallbackLabel = false) {
+		if (!msg) return ''
+		const cachedOriginal = msg.id ? originalCache?.get(msg.id) : undefined
+		let text = (cachedOriginal ?? msg.content ?? '').trim()
+
+		if (!text && allowFallbackLabel) {
+			const embedText = msg.embeds?.[0]?.title || msg.embeds?.[0]?.description
+			if (embedText) {
+				text = `[embed: ${String(embedText).trim()}]`
+			} else if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+				text = '[attachment]'
+			}
+		}
+
+		if (!text) return ''
+		const compact = text.replace(/\s+/g, ' ').trim()
+		if (compact.length > MAX_CONTEXT_CHARS) {
+			return `${compact.slice(0, MAX_CONTEXT_CHARS - 3)}...`
+		}
+		return compact
+	}
+
+	function resolveReplyParent(cursor, defaultChannelId, MessageStore, ReferencedMessageStore) {
+		const refObj = cursor?.referenced_message
+		const refMeta = cursor?.message_reference
+		if (refMeta?.type === 1) return null
+
+		const refId = refObj?.id || refMeta?.message_id
+		if (!refId) return null
+
+		const refChannelId = refObj?.channel_id || refMeta?.channel_id || defaultChannelId
+
+		const fromStore =
+			MessageStore?.getMessage?.(refChannelId, refId) ||
+			MessageStore?.getMessage?.(defaultChannelId, refId)
+		if (fromStore) return fromStore
+
+		const fromRefStore = ReferencedMessageStore?.getMessageByReference?.(
+			refChannelId,
+			refId,
+		)?.message
+		if (fromRefStore) return fromRefStore
+
+		return refObj || null
+	}
+
+	function collectMessageContext(message, originalCache, limit = DEFAULT_CONTEXT_LIMIT) {
+		const messageId = message?.id
+		const channelId = message?.channel_id
+		if (!messageId || !channelId) {
+			return { mode: 'none', entries: [] }
+		}
+
+		const MessageStore = getMessageStore()
+		const ReferencedMessageStore = getReferencedMessageStore()
+		const fullTarget = MessageStore?.getMessage?.(channelId, messageId) || message
+
+		const isReply = Boolean(
+			fullTarget?.referenced_message ||
+				(fullTarget?.message_reference?.message_id &&
+					fullTarget?.message_reference?.type !== 1),
+		)
+
+		if (isReply) {
+			const chain = []
+			const visited = new Set([String(messageId)])
+			let cursor = fullTarget
+
+			for (let depth = 0; depth < MAX_REPLY_DEPTH; depth++) {
+				const parent = resolveReplyParent(
+					cursor,
+					channelId,
+					MessageStore,
+					ReferencedMessageStore,
+				)
+				if (!parent?.id || visited.has(String(parent.id))) break
+				visited.add(String(parent.id))
+
+				const text = getRawContextText(parent, originalCache, true)
+				if (text) {
+					chain.push({
+						id: String(parent.id),
+						author: getAuthorName(parent),
+						text,
+					})
+				}
+				cursor = parent
+			}
+
+			if (chain.length > 0) {
+				chain.reverse()
+				return { mode: 'reply-chain', entries: chain }
+			}
+		}
+
+		const channelMessages = extractChannelMessages(MessageStore?.getMessages?.(channelId))
+		if (channelMessages.length === 0) {
+			return { mode: 'none', entries: [] }
+		}
+
+		const preceding = channelMessages
+			.filter((m) => m?.id && compareSnowflakes(m.id, messageId) < 0)
+			.sort((a, b) => compareSnowflakes(a.id, b.id))
+
+		const entries = []
+		for (let i = preceding.length - 1; i >= 0 && entries.length < limit; i--) {
+			const m = preceding[i]
+			const text = getRawContextText(m, originalCache, false)
+			if (!text) continue
+			entries.push({
+				id: String(m.id),
+				author: getAuthorName(m),
+				text,
+			})
+		}
+
+		entries.reverse()
+		return entries.length > 0
+			? { mode: 'channel-history', entries }
+			: { mode: 'none', entries: [] }
+	}
 
 	function getDispatcher() {
 		return (
@@ -479,12 +736,17 @@ CRITICAL FORMATTING RULES:
 		messageCache.set(messageId, originalContent)
 
 		const { masked, placeholders } = maskContent(originalContent)
+		const context =
+			settings.engine === 'ai'
+				? collectMessageContext(message, messageCache)
+				: undefined
 
 		try {
 			const res = await translate(masked, {
 				engine: settings.engine,
 				sourceLang: settings.sourceLanguage,
 				targetLang: settings.targetLanguage,
+				context,
 			})
 
 			const translatedText = unmaskContent(res.translatedText, placeholders)
@@ -1247,29 +1509,6 @@ CRITICAL FORMATTING RULES:
 					} catch {}
 				}
 
-				function findModuleByProps(...props) {
-					try {
-						const finders =
-							valenced?.modules?.finders ||
-							globalThis.valenced?.modules?.finders
-						const filters = finders?.filters
-						const filterFn = filters?.byProps || filters?.withProps
-						if (finders && filterFn) {
-							if (typeof finders.getModule === 'function') {
-								const mod = finders.getModule(filterFn(...props))
-								if (mod) return mod
-							}
-							if (typeof finders.lookupModule === 'function') {
-								const list = finders.lookupModule(filterFn(...props))
-								if (list && list.length > 0) return list[0]
-							}
-						}
-					} catch (e) {
-						console.warn('[Dislate] findModuleByProps error:', e)
-					}
-					return null
-				}
-
 				function getSelectedChannelId() {
 					if (selectedChannelStore?.getChannelId) {
 						try {
@@ -1641,6 +1880,9 @@ CRITICAL FORMATTING RULES:
 					} catch {}
 				}
 				localCleanups.length = 0
+				cachedMessageStore = null
+				cachedReferencedMessageStore = null
+				cachedUserStore = null
 				messageCache.clear()
 				translationCache.clear()
 			},

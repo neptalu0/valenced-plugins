@@ -1,3 +1,4 @@
+import type { MessageContext } from './context'
 import { LANGUAGES } from './languages'
 import { getSettings } from './storage'
 
@@ -5,6 +6,7 @@ export interface TranslationOptions {
 	engine?: 'google' | 'lingva' | 'ai'
 	targetLang?: string
 	sourceLang?: string
+	context?: MessageContext
 }
 
 export interface TranslationResult {
@@ -98,6 +100,7 @@ export async function translateAI(
 	text: string,
 	targetLang: string = 'en',
 	sourceLang: string = 'auto',
+	context?: MessageContext,
 ): Promise<TranslationResult> {
 	const trimmed = text.trim()
 	if (!trimmed) {
@@ -126,8 +129,15 @@ export async function translateAI(
 		url = `${url}/v1/chat/completions`
 	}
 	const targetName = LANGUAGES[targetLang] || targetLang
+	const sourceHint =
+		sourceLang && sourceLang !== 'auto'
+			? ` from ${LANGUAGES[sourceLang] || sourceLang}`
+			: ''
 
-	const systemPrompt = `You are a professional Discord translator. Translate the text into ${targetName}.
+	const systemPrompt = `You translate casual Discord chat messages${sourceHint} into ${targetName}.
+Discord chat is informal and full of slang, internet memes, shitposts, brainrot, typos, and sarcasm—do NOT make the translation stiff, formal, or overly literal. Match the original message's casual tone, vibe, and energy naturally in ${targetName}.
+If conversation context (recent chat messages or a reply chain) is provided, use it ONLY to understand pronouns, references, inside jokes, and tone—NEVER translate or include the context in your output.
+
 CRITICAL FORMATTING RULES:
 1. Preserve ALL Discord Markdown syntax exactly:
    - Bold: **text**
@@ -141,8 +151,20 @@ CRITICAL FORMATTING RULES:
    - Lists: bullet points (-, *, •) and numbered lists (1., 2.)
    - Inline code: \`code\`
 2. NEVER convert plain text or URLs into markdown links [text](url).
-3. Output ONLY the translated text, without commentary, notes, or surrounding quotes.
+3. Output ONLY the translated target message, without commentary, labels, notes, or surrounding quotes.
 4. Keep all placeholders like __DISLATE_0__, __DISLATE_1__, etc. completely untouched.`
+
+	let userContent = trimmed
+	if (context && context.entries.length > 0) {
+		const header =
+			context.mode === 'reply-chain'
+				? 'Reply chain context (oldest to immediate parent, for reference only — DO NOT translate or repeat):'
+				: 'Recent chat context (oldest to newest, for reference only — DO NOT translate or repeat):'
+		const contextLines = context.entries
+			.map((entry) => `- ${entry.author}: ${entry.text}`)
+			.join('\n')
+		userContent = `${header}\n${contextLines}\n\nTarget message to translate into ${targetName}:\n${trimmed}`
+	}
 
 	const response = await fetch(url, {
 		method: 'POST',
@@ -159,10 +181,10 @@ CRITICAL FORMATTING RULES:
 				},
 				{
 					role: 'user',
-					content: trimmed,
+					content: userContent,
 				},
 			],
-			temperature: 0.1,
+			temperature: 0.2,
 		}),
 	})
 
@@ -207,7 +229,11 @@ export async function translate(
 	const targetLang = options.targetLang || getSettings().targetLanguage || 'en'
 	const sourceLang = options.sourceLang || getSettings().sourceLanguage || 'auto'
 
-	const cacheKey = `${engine}:${sourceLang}:${targetLang}:${text}`
+	const contextKey =
+		engine === 'ai' && options.context?.entries?.length
+			? `:${options.context.mode}:${options.context.entries.map((e) => `${e.id}:${e.text}`).join('|')}`
+			: ''
+	const cacheKey = `${engine}:${sourceLang}:${targetLang}${contextKey}:${text}`
 	if (translationCache.has(cacheKey)) {
 		const cached = translationCache.get(cacheKey)
 		if (cached && cached.translatedText) {
@@ -218,7 +244,7 @@ export async function translate(
 	let result: TranslationResult | null = null
 
 	if (engine === 'ai') {
-		result = await translateAI(text, targetLang, sourceLang)
+		result = await translateAI(text, targetLang, sourceLang, options.context)
 	} else if (engine === 'lingva') {
 		try {
 			result = await translateLingva(text, targetLang, sourceLang)
